@@ -1,9 +1,9 @@
 package gohumble
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"os"
@@ -62,67 +62,66 @@ func updateCategory(category, outDir string) error {
 	return writeFeedToFile(feed, filepath.Join(outDir, category+".rss"))
 }
 
-func fetchProducts(category string) ([]Product, error) {
-	req, err := http.NewRequest(http.MethodGet, "https://www.humblebundle.com/"+category, nil)
+// detailFetches limits concurrent bundle-page requests across all categories.
+var detailFetches = make(chan struct{}, 4)
+
+// fetchFlightPayload downloads a humblebundle.com page and returns its
+// Next.js flight payload.
+func fetchFlightPayload(url string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("User-Agent", "gohumble-rss/1.0 (+https://github.com/Feuerlord2/Humble-RSS-Site)")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return "", fmt.Errorf("unexpected HTTP status %d for %s", resp.StatusCode, url)
 	}
 
 	doc, err := goquery.NewDocumentFromReader(resp.Body)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-
-	data := doc.Find("script#landingPage-json-data").First().Text()
-	if data == "" {
-		return nil, errors.New("script#landingPage-json-data not found in page")
-	}
-
-	return parseProducts([]byte(data), category)
+	return extractFlightPayload(doc)
 }
 
-func parseProducts(data []byte, category string) ([]Product, error) {
-	var page landingPage
-	if err := json.Unmarshal(data, &page); err != nil {
+func fetchProducts(category string) ([]Product, error) {
+	payload, err := fetchFlightPayload("https://www.humblebundle.com/" + category)
+	if err != nil {
+		return nil, err
+	}
+	products, err := parseListing(payload, category)
+	if err != nil {
 		return nil, err
 	}
 
-	raw, ok := page.Data[category]
-	if !ok {
-		return nil, fmt.Errorf("no %q section found in page data", category)
-	}
+	// The category page has no start dates or marketing text any more, so
+	// each bundle's own page is fetched for them. A bundle whose page fails
+	// is left without a start date and skipped by createFeed.
+	var wg sync.WaitGroup
+	for i := range products {
+		wg.Add(1)
+		go func(p *Product) {
+			defer wg.Done()
+			detailFetches <- struct{}{}
+			defer func() { <-detailFetches }()
 
-	var cd categoryData
-	if err := json.Unmarshal(raw, &cd); err != nil {
-		return nil, err
-	}
-	if len(cd.Mosaic) == 0 {
-		return nil, fmt.Errorf("no mosaic data found for %s", category)
-	}
-
-	// Collect products across all mosaic sections, deduplicated by URL.
-	seen := make(map[string]bool)
-	var products []Product
-	for _, section := range cd.Mosaic {
-		for _, p := range section.Products {
-			if p.ProductURL == "" || seen[p.ProductURL] {
-				continue
+			payload, err := fetchFlightPayload("https://www.humblebundle.com" + p.URL)
+			if err == nil {
+				p.Details, err = parseBundlePage(payload)
 			}
-			seen[p.ProductURL] = true
-			products = append(products, p)
-		}
+			if err != nil {
+				slog.Warn("fetching bundle details failed", "bundle", p.URL, "error", err)
+			}
+		}(&products[i])
 	}
+	wg.Wait()
 	return products, nil
 }
 
@@ -135,31 +134,32 @@ func createFeed(products []Product, category string) (*feeds.Feed, error) {
 	}
 
 	for _, product := range products {
-		if product.StartDateDatetime == "" {
-			slog.Warn("skipping product with empty start date", "product", product.TileShortName)
+		if product.Details.StartDate == "" {
+			slog.Warn("skipping product without start date", "product", product.Title)
 			continue
 		}
 
-		// Humble Bundle emits naive UTC timestamps ("2026-07-01T18:00:00");
-		// also accept a zone-suffixed RFC3339 value in case that ever changes.
-		dt, err := time.Parse("2006-01-02T15:04:05", product.StartDateDatetime)
+		// Humble Bundle now emits RFC3339 timestamps with milliseconds
+		// ("2026-11-29T19:00:00.000Z"); also accept the naive UTC form the
+		// old site used.
+		dt, err := time.Parse(time.RFC3339, product.Details.StartDate)
 		if err != nil {
-			dt, err = time.Parse(time.RFC3339, product.StartDateDatetime)
+			dt, err = time.Parse("2006-01-02T15:04:05", product.Details.StartDate)
 		}
 		if err != nil {
 			slog.Warn("skipping product with invalid date format",
-				"product", product.TileShortName, "date", product.StartDateDatetime)
+				"product", product.Title, "date", product.Details.StartDate)
 			continue
 		}
 
-		link := "https://www.humblebundle.com" + product.ProductURL
+		link := "https://www.humblebundle.com" + product.URL
 		feed.Items = append(feed.Items, &feeds.Item{
-			Title:       product.TileShortName,
+			Title:       product.Title,
 			Link:        &feeds.Link{Href: link},
 			Id:          link,
-			Content:     product.DetailedMarketingBlurb,
-			Created:     dt,
-			Description: product.ShortMarketingBlurb,
+			Content:     itemContent(product),
+			Created:     dt.UTC(),
+			Description: product.Details.Headline,
 		})
 	}
 
@@ -177,6 +177,24 @@ func createFeed(products []Product, category string) (*feeds.Feed, error) {
 	feed.Created = feed.Items[0].Created
 
 	return feed, nil
+}
+
+// itemContent is the bundle's marketing text, or a list of its items when
+// the bundle page has none.
+func itemContent(p Product) string {
+	if p.Details.Details != "" {
+		return p.Details.Details
+	}
+	if len(p.IncludedItemTitles) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<ul>")
+	for _, t := range p.IncludedItemTitles {
+		sb.WriteString("<li>" + html.EscapeString(t) + "</li>")
+	}
+	sb.WriteString("</ul>")
+	return sb.String()
 }
 
 func writeFeedToFile(feed *feeds.Feed, path string) error {

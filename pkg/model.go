@@ -1,27 +1,22 @@
 package gohumble
 
-import "encoding/json"
-
-// landingPage matches the JSON embedded in the script#landingPage-json-data
-// tag on humblebundle.com category pages. The category key under "data"
-// ("books", "games", "software") mirrors the page URL, so it is looked up
-// dynamically instead of hardcoding one struct per category.
-type landingPage struct {
-	Data map[string]json.RawMessage `json:"data"`
-}
-
-type categoryData struct {
-	Mosaic []struct {
-		Products []Product `json:"products"`
-	} `json:"mosaic"`
-}
-
-// Product holds the subset of tile fields the RSS feed needs; unknown JSON
-// fields are ignored by encoding/json.
+// Product is one bundle tile from a category page (an "algolia-hit" in the
+// page's flight data). Unknown JSON fields are ignored by encoding/json.
 type Product struct {
-	ProductURL             string `json:"product_url"`
-	TileShortName          string `json:"tile_short_name"`
-	ShortMarketingBlurb    string `json:"short_marketing_blurb"`
-	DetailedMarketingBlurb string `json:"detailed_marketing_blurb"`
-	StartDateDatetime      string `json:"start_date|datetime"`
+	URL                string   `json:"url"`
+	Title              string   `json:"title"`
+	Category           string   `json:"category"`
+	EndDate            string   `json:"endDate"`
+	IncludedItemTitles []string `json:"includedItemTitles"`
+
+	// Filled in from the bundle's own page, since the category page no
+	// longer carries a start date or marketing text.
+	Details bundlePage `json:"-"`
+}
+
+// bundlePage holds the fields the feed needs from a bundle page.
+type bundlePage struct {
+	StartDate string // e.g. "2026-11-29T19:00:00.000Z"
+	Headline  string // short tagline, used as the item description
+	Details   string // HTML marketing text, used as the item content
 }
